@@ -150,7 +150,7 @@ PROVEDORES_CHAVE = {
                      "ajuda": "z.ai. GLM-4.7-Flash, GLM-4.5-Flash e GLM-4.6V-Flash são gratuitos."},
 }
 
-MODELO_CUSTOM = "✎ Outro (digitar)"
+MODELO_CUSTOM = "✎ Outro (digite abaixo)"
 
 st.set_page_config(
     page_title="Vitheorem",
@@ -160,8 +160,6 @@ st.set_page_config(
 )
 
 st.logo(URL_LOGO, icon_image=URL_LOGO, size="large")
-
-
 
 if "resultado_compilacao" not in st.session_state:
     st.session_state.resultado_compilacao = None
@@ -191,8 +189,15 @@ def separar_topicos_texto(texto) -> list:
     if not isinstance(texto, str) or not texto.strip():
         return []
     formatado = texto
-    for n in range(2, 10):
-        formatado = formatado.replace(f" {n}. ", f"\n{n}. ")
+    pos = 0
+    # Quebra em itens "2. ", "3. ", ... (qualquer quantidade), exigindo a sequência
+    # correta para não cortar frases como "no degrau 5. Em seguida".
+    for n in range(2, 100):
+        m = re.compile(rf"[ \t]+{n}\.[ \t]+").search(formatado, pos)
+        if not m:
+            break
+        formatado = formatado[:m.start()] + f"\n{n}. " + formatado[m.end():]
+        pos = m.start() + 1
     return [linha.strip() for linha in formatado.split("\n") if linha.strip()]
 
 
@@ -444,10 +449,10 @@ def obter_prompt_diagnostico() -> str:
     return """Você é um Engenheiro de Manutenção Sênior especialista em troubleshooting de Rockwell Logix 5000.
 O usuário fornecerá o código L5X atual (incluindo o RELATORIO DE PRE-AUDITORIA ESTATICA e a ARVORE DE INTERTRAVAMENTOS E DEPENDENCIAS gerados pelo Python) e o sintoma da falha.
 Sua missão é atuar como um painel "First-Out" e analisador de intertravamentos em cascata:
-1. Analise com prioridade máxima todos os itens apontados na seção 'RELATORIO DE PRE-AUDITORIA ESTATICA (PYTHON)' (como [TAG MORTA], [DOUBLE COIL], [CONFLITO DE SCAN], [DEADLOCK], [LATCH SEM UNLATCH]), começando pelos de severidade ERRO, depois AVISO, e rastreie a cadeia completa na seção 'ARVORE DE INTERTRAVAMENTOS E DEPENDENCIAS (BACKTRACKING)' até chegar às entradas físicas ou bloqueios raiz.
-2. Na árvore, cada ALVO lista suas escritas (OTE, OTL, OTU, TON...) com a rotina e o degrau, e abaixo delas as condições exigidas. Os rótulos indicam o ponto final de cada ramo: [TAG NAO DECLARADA NO PROJETO] (erro de declaração: nunca a trate como entrada física de campo, mesmo que o nome comece com Inp_), [ENTRADA FISICA DE CAMPO] (verifique o sinal em campo), [BLOQUEIO RAIZ: TAG MORTA (NUNCA ESCRITA)] (a condição nunca será atendida), [INTERTRAVAMENTO INTERNO] (continue rastreando), [SELO/RETENCAO], DEPENDENCIA CIRCULAR e SEM PRODUTOR IDENTIFICADO. Quando uma linha disser "(detalhado na árvore de X)", a cadeia completa dessa tag está dentro do bloco de X; procure lá. Linhas com [ATENCAO 2.2 ...] indicam contato apontando para a estrutura TIMER/COUNTER em vez de um bit de status. Dê prioridade às tags em [BLOQUEIO RAIZ] e às ligadas ao sintoma descrito.
+1. Analise com prioridade máxima todos os itens apontados na seção 'RELATORIO DE PRE-AUDITORIA ESTATICA (PYTHON)' (como [TAG MORTA], [DOUBLE COIL], [CONFLITO DE SCAN], [DEADLOCK], [LATCH SEM UNLATCH], [PROGRAMA NÃO AGENDADO EM NENHUMA TASK]), começando pelos de severidade ERRO, depois AVISO, e rastreie a cadeia completa na seção 'ARVORE DE INTERTRAVAMENTOS E DEPENDENCIAS (BACKTRACKING)' até chegar às entradas físicas ou bloqueios raiz.
+2. Na árvore, cada ALVO lista suas escritas (OTE, OTL, OTU, TON...) com a rotina e o degrau, e abaixo delas as condições exigidas. Os rótulos indicam o ponto final de cada ramo: [TAG NAO DECLARADA NO PROJETO] (erro de declaração: nunca a trate como entrada física de campo, mesmo que o nome comece com Inp_), [ENTRADA FISICA DE CAMPO] (verifique o sinal em campo), [BLOQUEIO RAIZ: TAG MORTA (NUNCA ESCRITA)] (a condição nunca será atendida), [INTERTRAVAMENTO INTERNO] (continue rastreando), [SELO/RETENCAO], DEPENDENCIA CIRCULAR, SEM PRODUTOR IDENTIFICADO e [CONDICAO INVALIDA: EXPRESSAO NO LUGAR DE ENDERECO BOOL] (o contato recebeu uma expressão como XIC(Tag>10); é erro de sintaxe e a saída desse degrau NÃO é incondicional). Quando uma linha disser "(detalhado na árvore de X)", a cadeia completa dessa tag está dentro do bloco de X; procure lá. Linhas com [ATENCAO 2.2 ...] indicam contato apontando para a estrutura TIMER/COUNTER em vez de um bit de status. Dê prioridade às tags em [BLOQUEIO RAIZ] e às ligadas ao sintoma descrito.
 3. Encontre todas as causas raízes exatas do problema lógico, relacionando-as ao sintoma relatado. Cite sempre a tag e a localização (rotina e degrau) exatamente como aparecem no contexto. Cite o código e o título das regras exatamente como no relatório (por exemplo, 3.1 DOUBLE COIL é diferente de 3.4 CONFLITO DE SCAN) e o tipo de instrução exatamente como aparece na árvore (OTE, OTL, OTU, TON...): nunca chame uma bobina OTE de latch nem confunda OTE com OTL. Não invente tags, rotinas ou degraus que não estejam no contexto. Se a árvore estiver ausente, truncada ou o contexto não bastar para concluir, diga isso de forma explícita em vez de supor.
-4. Não gere códigos completos nem XML.
+4. Não gere códigos completos nem XML. Ao sugerir correções, siga as regras do Studio 5000: (a) comparação numérica é uma instrução de condição própria, em série no degrau, ex.: GRT(Val_Nivel,10); nunca dentro de XIC/XIO, e nunca use EQU para representar 'maior que'; (b) o preset de TON/TOF/CTU é um valor literal, ou ajustado com MOV em .PRE; um valor que apareceu no lugar do preset não é uma tag a declarar; (c) nunca sugira converter uma tag numérica (DINT/INT/REAL) para BOOL nem usar um bit (.0) para representar um valor analógico; (d) tag em [TAG NAO DECLARADA NO PROJETO] deve ser declarada com tipo coerente com o uso, ou o degrau corrigido/removido; (e) OTE em programa não agendado não executa: o conflito de double coil só passa a existir se o programa for agendado, e você deve dizer isso.
 5. Escreva 'causa_raiz' e 'sugestao_correcao' como texto com itens numerados no formato "1. ... 2. ... 3. ...", um item por falha ou por passo, em ordem de prioridade.
 6. Em 'tags_investigar', liste apenas nomes de tags reais do contexto, as mais importantes primeiro.
 7. Retorne EXCLUSIVAMENTE um JSON com esta estrutura exata:
@@ -607,7 +612,7 @@ with st.sidebar:
             modelo = st.text_input("Nome do modelo", key=f"modelo_custom_{provedor}",
                                    placeholder="ex: provedor/nome-do-modelo")
 
-    with st.expander("Keys & Endpoints"):
+    with st.expander("Chaves & endpoints (todos os provedores)"):
         
         for outro in PROVEDORES_MODELOS:
             if outro != provedor and precisa_chave(outro):
@@ -625,7 +630,7 @@ with st.sidebar:
             list(PROVEDORES_MODELOS.keys()),
             key="fallback_sel",
             help="Se o provedor principal falhar, tenta estes na ordem selecionada, usando o 1º modelo de cada um. "
-                 "Atenção: provedores pagos (OpenAI, Claude, etc.) geram custo se entrarem no fallback."
+                 "Atenção: provedores pagos (OpenAI, Claude) geram custo se entrarem no fallback."
         )
         plano_fb, ignorados_fb = [], []
         for p_fb in fallback_sel:
@@ -682,6 +687,7 @@ with col_esq:
             with tempfile.NamedTemporaryFile(delete=False, suffix=".L5X") as tmp:
                 tmp.write(arquivo_up.getvalue())
                 tmp_path = tmp.name
+            arquivo_valido = True
             try:
                 contexto_projeto = extrair_contexto_l5x(tmp_path)
                 if MARCADOR_ARVORE in contexto_projeto:
@@ -692,11 +698,15 @@ with col_esq:
                         "Marcador de Árvore não encontrado no parser. "
                         "Verifique se parser_l5x.py é a versão com 'montar_contexto' atualizada."
                     )
+            except ValueError as e:
+                arquivo_valido = False
+                st.error(f"Arquivo L5X inválido: {e} O projeto será tratado como novo, sem usar o arquivo.")
             finally:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
-            with st.expander("Estrutura L5X e Pré-Auditoria Extraída"):
-                st.code(contexto_projeto, language="text")
+            if arquivo_valido:
+                with st.expander("Estrutura L5X e Pré-Auditoria Extraída"):
+                    st.code(contexto_projeto, language="text")
 
         if eh_modo_diagnostico:
             label_texto = "╰┈➤ Descrição:"
