@@ -48,6 +48,10 @@ REGRAS = {
     "8.2": ("ERRO", "AOI COM ARGUMENTOS INCOMPATÍVEIS COM ASSINATURA"),
     "8.3": ("AVISO", "MISTURA INT/REAL EM EXPRESSÃO CPT/CMP"),
     "8.4": ("AVISO", "COMPARAÇÃO DIRETA DE PONTO FLUTUANTE (PRECISÃO)"),
+    "9.1": ("AVISO", "PROGRAMA NÃO AGENDADO EM NENHUMA TASK (NUNCA EXECUTA)"),
+    "9.2": ("INFO", "ROTINA NÃO AUDITADA (SOMENTE RLL E ST SÃO ANALISADAS)"),
+    "9.3": ("INFO", "PROGRAMA, TASK OU MÓDULO DESABILITADO/INIBIDO"),
+    "9.4": ("INFO", "EDIÇÃO ONLINE PRESENTE NO ARQUIVO"),
 }
 
 PREFIXOS_INTERNOS = ("sts_", "alm_", "out_", "val_", "tmr_", "cnt_")
@@ -1049,6 +1053,7 @@ class UnidadeRotina:
     degraus: list = field(default_factory=list)
     codigo_st: str = ""
     elemento: Optional[ET.Element] = None
+    extra: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1059,6 +1064,10 @@ class Projeto:
     raiz: Optional[ET.Element] = None
     comentarios_texto: list = field(default_factory=list)
     modo_texto: bool = False
+    modulos: list = field(default_factory=list)
+    tarefas: list = field(default_factory=list)
+    programas: list = field(default_factory=list)
+    programas_especiais: set = field(default_factory=set)
 
 
 
@@ -1139,12 +1148,108 @@ def registrar_tipo_usuario(ctx, tipo_elem):
     ctx.tipos[nome.lower()] = membros
 
 
+RAIZ_L5X = "RSLogix5000Content"
+
+
+class ErroL5X(ValueError):
+    """Arquivo ausente, XML corrompido ou que não é um L5X."""
+
+
+def ler_l5x(caminho):
+    """Lê e valida um .L5X. Remove namespaces das tags para o resto do parser funcionar igual."""
+    caminho = Path(caminho)
+    if not caminho.exists():
+        raise ErroL5X(f"Arquivo não encontrado: {caminho}")
+    try:
+        root = ET.parse(caminho).getroot()
+    except ET.ParseError as e:
+        raise ErroL5X(f"XML inválido ou corrompido ({e}).") from e
+    for elemento in root.iter():
+        if isinstance(elemento.tag, str) and "}" in elemento.tag:
+            elemento.tag = elemento.tag.split("}", 1)[1]
+    if root.tag != RAIZ_L5X:
+        raise ErroL5X(
+            f"Não é um arquivo L5X: o elemento raiz é '{root.tag}', esperado '{RAIZ_L5X}'."
+        )
+    return root
+
+
+def info_controlador(controlador):
+    revisao = ".".join(
+        x for x in (controlador.attrib.get("MajorRev", ""), controlador.attrib.get("MinorRev", "")) if x
+    )
+    return {
+        "controlador": controlador.attrib.get("Name", ""),
+        "processador": controlador.attrib.get("ProcessorType", ""),
+        "firmware": revisao,
+        "descricao_controlador": (controlador.findtext("Description") or "").strip().replace("\n", " "),
+    }
+
+
+def ler_tarefas(controlador):
+    tarefas = []
+    for tarefa in controlador.findall("Tasks/Task"):
+        tarefas.append({
+            "nome": tarefa.attrib.get("Name", ""),
+            "tipo": tarefa.attrib.get("Type", ""),
+            "taxa": tarefa.attrib.get("Rate", ""),
+            "prioridade": tarefa.attrib.get("Priority", ""),
+            "watchdog": tarefa.attrib.get("Watchdog", ""),
+            "inibida": tarefa.attrib.get("InhibitTask", "false").lower() == "true",
+            "programas": [
+                p.attrib.get("Name", "") for p in tarefa.findall("ScheduledPrograms/ScheduledProgram")
+                if p.attrib.get("Name")
+            ],
+        })
+    return tarefas
+
+
+def ler_modulos(controlador):
+    modulos = []
+    for modulo in controlador.findall("Modules/Module"):
+        modulos.append({
+            "nome": modulo.attrib.get("Name", ""),
+            "catalogo": modulo.attrib.get("CatalogNumber", ""),
+            "pai": modulo.attrib.get("ParentModule", ""),
+            "porta": modulo.attrib.get("ParentModPortId", ""),
+            "inibido": modulo.attrib.get("Inhibited", "false").lower() == "true",
+        })
+    return modulos
+
+
+def resumir_rotina_grafica(rot, tipo):
+    """Contagem aproximada de FBD/SFC, linguagens que o auditor não analisa."""
+    if tipo == "FBD":
+        folhas = rot.findall("FBDContent/Sheet")
+        blocos = sum(1 for f in folhas for c in f if c.tag in ("Block", "AddOnInstruction"))
+        fios = sum(1 for f in folhas for c in f if c.tag == "Wire")
+        return f"{len(folhas)} folha(s), {blocos} bloco(s), {fios} fio(s)"
+    if tipo == "SFC":
+        sfc = rot.find("SFCContent")
+        if sfc is None:
+            return ""
+        return (f"{len(sfc.findall('Step'))} step(s), {len(sfc.findall('Transition'))} transição(ões), "
+                f"{len(list(sfc.iter('Action')))} ação(ões)")
+    return ""
+
+
+def escolher_conteudo_st(blocos):
+    """Com edições online há vários <STContent>; usa a versão original e informa as demais."""
+    if not blocos:
+        return [], []
+    preferidos = [b for b in blocos if b.attrib.get("OnlineEditType", "") in ("", "Original")]
+    escolhido = preferidos[0] if preferidos else blocos[0]
+    ignoradas = [b.attrib.get("OnlineEditType", "") or "sem tipo" for b in blocos if b is not escolhido]
+    return escolhido.findall("Line"), ignoradas
+
+
 def montar_rotina(programa, escopo, rot):
     nome = rot.attrib.get("Name", "Rotina")
     tipo = rot.attrib.get("Type", "")
     unidade = UnidadeRotina(programa, nome, tipo, escopo, [], "", rot)
     if tipo == "RLL":
-        for indice, rung in enumerate(rot.findall("RLLContent/Rung")):
+        rungs = rot.findall("RLLContent/Rung")
+        for indice, rung in enumerate(rungs):
             unidade.degraus.append(Degrau(
                 programa=programa, rotina=nome,
                 numero=rung.attrib.get("Number", str(indice)),
@@ -1153,8 +1258,16 @@ def montar_rotina(programa, escopo, rot):
                 comentario=(rung.findtext("Comment") or "").strip(),
                 elemento=rung, indice=indice,
             ))
+        tipos_edicao = sorted({r.attrib["OnlineEditType"] for r in rungs if r.attrib.get("OnlineEditType")})
+        if tipos_edicao:
+            unidade.extra["rungs_edicao_online"] = tipos_edicao
     elif tipo == "ST":
-        unidade.codigo_st = "\n".join((linha.text or "") for linha in rot.findall("STContent/Line"))
+        linhas, ignoradas = escolher_conteudo_st(rot.findall("STContent"))
+        unidade.codigo_st = "\n".join((linha.text or "") for linha in linhas)
+        if ignoradas:
+            unidade.extra["st_edicoes_ignoradas"] = ignoradas
+    else:
+        unidade.extra["resumo"] = resumir_rotina_grafica(rot, tipo)
     return unidade
 
 
@@ -1169,6 +1282,8 @@ def carregar_projeto(root):
     controlador = root.find("Controller")
     if controlador is None:
         controlador = root
+    else:
+        cabecalho.update(info_controlador(controlador))
 
     for tipo_elem in controlador.iter("DataType"):
         registrar_tipo_usuario(ctx, tipo_elem)
@@ -1178,8 +1293,14 @@ def carregar_projeto(root):
         registrar_tags(ctx, "controller", tags_ctrl.findall("Tag"))
 
     rotinas = []
+    programas = []
     for programa in controlador.iter("Program"):
         nome = programa.attrib.get("Name", "Programa")
+        programas.append({
+            "nome": nome,
+            "desabilitado": programa.attrib.get("Disabled", "false").lower() == "true",
+            "pai": programa.attrib.get("Parent", ""),
+        })
         registrar_tags(ctx, nome, programa.findall("Tags/Tag"))
         registrar_parametros(ctx, nome, programa.findall("Parameters/Parameter"))
         for rot in programa.findall("Routines/Routine"):
@@ -1212,7 +1333,17 @@ def carregar_projeto(root):
         for rot in aoi.findall("Routines/Routine"):
             rotinas.append(montar_rotina(f"AOI {nome_aoi}", escopo, rot))
 
-    return Projeto(ctx, rotinas, cabecalho, root)
+    projeto = Projeto(ctx, rotinas, cabecalho, root)
+    projeto.programas = programas
+    if controlador is not root:
+        projeto.tarefas = ler_tarefas(controlador)
+        projeto.modulos = ler_modulos(controlador)
+        # Programas ligados ao controlador por atributo (ex: MajorFaultProgram, PowerLossProgram)
+        projeto.programas_especiais = {
+            valor.lower() for chave, valor in controlador.attrib.items()
+            if chave.endswith("Program") and valor
+        }
+    return projeto
 
 
 def carregar_tags_arquivo(caminho):
@@ -2568,9 +2699,15 @@ class AuditorLadder:
                         "inst": meta[0], "raw": meta[1],
                         "tag_base": meta[2], "chave": meta[3],
                     })
+        invalidas = []
+        if operacao is not None:
+            for at in atomos(operacao.cond):
+                if at[1].startswith("lit::") and not at[3]:
+                    invalidas.append({"inst": "XIC" if at[2] else "XIO", "raw": at[1][5:]})
         self.produtores[alvo.chave_raiz].append(
             {
                 "ref": local.ref, "tipo": nome, "condicoes": condicoes,
+                "condicoes_invalidas": invalidas,
                 "cond": operacao.cond if operacao is not None else VERDADEIRO,
             }
         )
@@ -2824,6 +2961,68 @@ class AuditorLadder:
         self.verificar_preset_zero()
         self.verificar_orfas()
         self.verificar_nomes_declarados()
+        self.verificar_estrutura()
+
+    def verificar_estrutura(self):
+        proj = self.proj
+        for rot in proj.rotinas:
+            local = f"{rot.programa}/{rot.nome}"
+            if rot.tipo not in ("RLL", "ST"):
+                resumo = rot.extra.get("resumo", "")
+                self.rel.adicionar(
+                    "9.2", local,
+                    f"Rotina {rot.tipo or 'de tipo desconhecido'} '{rot.nome}' não foi auditada"
+                    + (f" ({resumo})." if resumo else "."),
+                    "Revise esta lógica manualmente: as regras de ladder e ST não se aplicam a ela.",
+                )
+            ignoradas = rot.extra.get("st_edicoes_ignoradas")
+            if ignoradas:
+                self.rel.adicionar(
+                    "9.4", local,
+                    f"A rotina ST tem versões de edição online ({', '.join(ignoradas)}). "
+                    "Foi auditada a versão original; as demais foram ignoradas.",
+                    "Finalize ou descarte as edições online no Studio 5000 e exporte o projeto novamente.",
+                )
+            tipos_rll = rot.extra.get("rungs_edicao_online")
+            if tipos_rll:
+                self.rel.adicionar(
+                    "9.4", local,
+                    f"Há degraus com OnlineEditType ({', '.join(tipos_rll)}). Todos são analisados como lógica ativa, "
+                    "o que pode duplicar degraus e gerar falsos positivos (ex: 3.1 double coil).",
+                    "Finalize ou descarte as edições online no Studio 5000 e exporte o projeto novamente.",
+                )
+        if proj.modo_texto:
+            return
+        for prog in proj.programas:
+            if prog["desabilitado"]:
+                self.rel.adicionar(
+                    "9.3", prog["nome"],
+                    f"O programa '{prog['nome']}' está desabilitado (Disabled=true) e não executa.",
+                )
+        for tarefa in proj.tarefas:
+            if tarefa["inibida"]:
+                agendados = ", ".join(tarefa["programas"]) or "nenhum"
+                self.rel.adicionar(
+                    "9.3", f"Task {tarefa['nome']}",
+                    f"A task '{tarefa['nome']}' está inibida; programas agendados que não executam: {agendados}.",
+                )
+        for modulo in proj.modulos:
+            if modulo["inibido"]:
+                self.rel.adicionar(
+                    "9.3", f"Módulo {modulo['nome']}",
+                    f"O módulo '{modulo['nome']}' ({modulo['catalogo']}) está inibido; suas E/S não são atualizadas.",
+                )
+        if proj.tarefas and proj.cabecalho.get("tipo_alvo") == "Controller":
+            agendados = {p.lower() for t in proj.tarefas for p in t["programas"]}
+            for prog in proj.programas:
+                nome = prog["nome"].lower()
+                if nome in agendados or nome in proj.programas_especiais or prog["pai"]:
+                    continue
+                self.rel.adicionar(
+                    "9.1", prog["nome"],
+                    f"O programa '{prog['nome']}' não está agendado em nenhuma task, então sua lógica nunca executa.",
+                    "Agende o programa em uma task (Controller Organizer > Tasks) ou remova-o.",
+                )
 
     def verificar_bobinas(self):
         for chave, por_instrucao in self.escritas.items():
@@ -3159,8 +3358,7 @@ class AuditorLadder:
 def carregar_entrada(caminho, tags_path=None):
     p = Path(caminho)
     if p.suffix.lower() == ".l5x":
-        root = ET.parse(caminho).getroot()
-        return carregar_projeto(root)
+        return carregar_projeto(ler_l5x(caminho))
     texto = p.read_text(encoding="utf-8", errors="replace")
     tags = carregar_tags_arquivo(tags_path) if tags_path else None
     return projeto_de_texto(texto, tags)
@@ -3201,7 +3399,7 @@ def main(argv=None):
 
     try:
         projeto = carregar_entrada(args.entrada, args.tags)
-    except (OSError, ET.ParseError) as e:
+    except (OSError, ET.ParseError, ValueError) as e:
         print(f"Falha ao carregar '{args.entrada}': {e}", file=sys.stderr)
         return 2
 
@@ -3269,6 +3467,7 @@ def linhas_subarvore(auditor, chave, prefixo, caminho, profundidade, limite, mos
             cabecalho += " [SELO/RETENCAO]"
         linhas.append(cabecalho)
         filhos = [c for c in condicoes if c["chave"] != chave]
+        filhos += [dict(c, invalida=True) for c in prod.get("condicoes_invalidas", [])]
         if not filhos:
             linhas.append(f"{prefixo}{continuacao}└── (Acionamento direto incondicional)")
             continue
@@ -3276,6 +3475,12 @@ def linhas_subarvore(auditor, chave, prefixo, caminho, profundidade, limite, mos
             ultimo_filho = j == len(filhos) - 1
             ramo_filho = "└── " if ultimo_filho else "├── "
             continuacao_filho = "    " if ultimo_filho else "│   "
+            if cond.get("invalida"):
+                linhas.append(
+                    f"{prefixo}{continuacao}{ramo_filho}{cond['inst']}({cond['raw']}) -> "
+                    "[CONDICAO INVALIDA: EXPRESSAO NO LUGAR DE ENDERECO BOOL; use GRT/LES/GEQ/LEQ/EQU/NEQ]"
+                )
+                continue
             rotulo = rotulo_condicao_arvore(auditor, cond["chave"])
             em_ciclo = cond["chave"] in caminho
             if em_ciclo:
@@ -3325,12 +3530,56 @@ def gerar_texto_arvore(auditor, limite=None):
     return "\n\n".join(blocos)
 
 
+LIMITE_MODULOS_CONTEXTO = 80
+
+
+def linhas_estrutura(projeto):
+    linhas = []
+    cab = projeto.cabecalho
+    if cab.get("controlador"):
+        partes = [f"Nome: {cab['controlador']}"]
+        if cab.get("processador"):
+            partes.append(f"Processador: {cab['processador']}")
+        if cab.get("firmware"):
+            partes.append(f"Firmware: {cab['firmware']}")
+        linhas.append("=== CONTROLADOR ===")
+        linhas.append(" | ".join(partes))
+        if cab.get("descricao_controlador"):
+            linhas.append(f"Descrição: {cab['descricao_controlador']}")
+        linhas.append("")
+    if projeto.tarefas:
+        linhas.append(f"=== TASKS E PROGRAMAS AGENDADOS ({len(projeto.tarefas)}) ===")
+        for t in projeto.tarefas:
+            detalhes = [t["tipo"] or "?"]
+            if t["taxa"]:
+                detalhes.append(f"{t['taxa']} ms")
+            if t["prioridade"]:
+                detalhes.append(f"prioridade {t['prioridade']}")
+            if t["watchdog"]:
+                detalhes.append(f"watchdog {t['watchdog']} ms")
+            if t["inibida"]:
+                detalhes.append("INIBIDA")
+            linhas.append(f"- {t['nome']} [{', '.join(detalhes)}]: {', '.join(t['programas']) or '(nenhum programa)'}")
+        linhas.append("")
+    if projeto.modulos:
+        linhas.append(f"=== MÓDULOS DE I/O ({len(projeto.modulos)}) ===")
+        for m in projeto.modulos[:LIMITE_MODULOS_CONTEXTO]:
+            pai = f" | pai: {m['pai']}:{m['porta']}" if m["pai"] else ""
+            inibido = " | INIBIDO" if m["inibido"] else ""
+            linhas.append(f"- {m['nome']} | {m['catalogo'] or '?'}{pai}{inibido}")
+        if len(projeto.modulos) > LIMITE_MODULOS_CONTEXTO:
+            linhas.append(f"... e mais {len(projeto.modulos) - LIMITE_MODULOS_CONTEXTO} módulo(s) omitido(s)")
+        linhas.append("")
+    return linhas
+
+
 def montar_contexto(projeto, relatorio, auditor=None):
     linhas = []
     linhas.append("=== CABEÇALHO DO PROJETO ===")
     linhas.append(f"Versão: {projeto.cabecalho.get('versao')}")
     linhas.append(f"Alvo: {projeto.cabecalho.get('nome_alvo')} ({projeto.cabecalho.get('tipo_alvo')})")
     linhas.append("")
+    linhas.extend(linhas_estrutura(projeto))
     linhas.append("=== RELATÓRIO DE PRÉ-AUDITORIA ESTÁTICA (PYTHON) ===")
     contagem = relatorio.contagem()
     linhas.append(f"Total: {contagem['ERRO']} erro(s), {contagem['AVISO']} aviso(s), {contagem['INFO']} info(s)")
@@ -3344,11 +3593,8 @@ def montar_contexto(projeto, relatorio, auditor=None):
 
 
 def extrair_contexto_l5x(caminho_arquivo):
-    caminho = Path(caminho_arquivo)
-    if not caminho.exists():
-        return f"Erro: Arquivo não encontrado em {caminho}"
-    root = ET.parse(caminho).getroot()
-    projeto = carregar_projeto(root)
+    """Levanta ErroL5X (subclasse de ValueError) se o arquivo não existir, estiver corrompido ou não for um L5X."""
+    projeto = carregar_projeto(ler_l5x(caminho_arquivo))
     auditor = AuditorLadder(projeto)
     relatorio = auditor.executar()
     return montar_contexto(projeto, relatorio, auditor)
