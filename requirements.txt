@@ -1,0 +1,6 @@
+streamlit
+pandas
+openai
+groq
+anthropic
+google-genai
